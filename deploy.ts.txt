@@ -1,0 +1,93 @@
+deploy.ts
+
+/**
+ * BTC Fortune Lottery — OPNet Deployment Script
+ *
+ * Usage:
+ *   npx ts-node --esm deploy.ts --network testnet --wif YOUR_WIF_KEY
+ */
+
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
+import { JSONRpcProvider } from 'opnet';
+import { TransactionFactory } from '@btc-vision/transaction';
+import { networks } from '@btc-vision/bitcoin';
+import { ECPairFactory } from '@btc-vision/ecpair';
+import * as ecc from '@btc-vision/bitcoin/src/ecc/eccLib.js';
+
+const ECPair = ECPairFactory(ecc);
+
+// ── CLI args ─────────────────────────────────────────────────────────────────
+const args = process.argv.slice(2);
+const flag = (name: string): string | undefined => {
+    const idx = args.indexOf(`--${name}`);
+    return idx !== -1 ? args[idx + 1] : undefined;
+};
+
+const networkArg = flag('network') ?? 'testnet';
+const wif = flag('wif');
+
+if (!wif) {
+    console.error('❌  Missing --wif flag (WIF-encoded private key)');
+    process.exit(1);
+}
+
+// ── Network config ────────────────────────────────────────────────────────────
+const NETWORK_MAP: Record<string, typeof networks.bitcoin> = {
+    regtest: networks.regtest,
+    testnet: networks.testnet,
+    mainnet: networks.bitcoin,
+};
+
+const RPC_MAP: Record<string, string> = {
+    regtest: 'http://localhost:9001',
+    testnet: 'https://testnet.opnet.org',
+    mainnet: 'https://api.opnet.org',
+};
+
+const network = NETWORK_MAP[networkArg];
+const rpcUrl  = RPC_MAP[networkArg];
+
+if (!network || !rpcUrl) {
+    console.error(`❌  Unknown network: ${networkArg}`);
+    process.exit(1);
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
+async function deploy(): Promise<void> {
+    console.log(`\n🚀  Deploying BTC Fortune Lottery to ${networkArg}...\n`);
+
+    const wasmPath = resolve(process.cwd(), 'contract/build/BTCFortuneLottery.wasm');
+    const wasm = readFileSync(wasmPath);
+    console.log(`📦  Loaded WASM: ${wasmPath} (${wasm.byteLength} bytes)`);
+
+    const keypair  = ECPair.fromWIF(wif as string, network);
+    const provider = new JSONRpcProvider(rpcUrl, network);
+
+    console.log(`🔑  Deployer pubkey: ${keypair.publicKey.toString('hex').slice(0, 16)}...`);
+
+    const factory = new TransactionFactory({ provider, network });
+
+    const deployResult = await factory.deployContract({
+        signer:   keypair,
+        bytecode: new Uint8Array(wasm),
+        network,
+    });
+
+    if (!deployResult) {
+        console.error('❌  Deployment failed — no result returned');
+        process.exit(1);
+    }
+
+    console.log('\n✅  Contract deployed successfully!');
+    console.log(`   Contract address : ${deployResult.contractAddress}`);
+    console.log(`   Deployment txid  : ${deployResult.txid}`);
+    console.log('\n📝  Next steps:');
+    console.log(`   1. Set VITE_LOTTERY_ADDRESS=${deployResult.contractAddress} in frontend/.env`);
+    console.log(`   2. Run: cd frontend && npm run dev\n`);
+}
+
+deploy().catch((err: unknown) => {
+    console.error('❌  Deployment error:', err);
+    process.exit(1);
+});

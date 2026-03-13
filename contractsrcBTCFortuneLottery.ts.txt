@@ -1,0 +1,403 @@
+contract/src/BTCFortuneLottery.ts
+
+import { u256 } from '@btc-vision/as-bignum/assembly';
+import {
+    Address,
+    Blockchain,
+    BytesWriter,
+    Calldata,
+    encodeSelector,
+    OP_NET,
+    Revert,
+    SafeMath,
+    Selector,
+    StoredAddressArray,
+    StoredBoolean,
+    StoredU32,
+    StoredU256,
+    StoredU64,
+    EMPTY_POINTER,
+    AddressMemoryMap,
+} from '@btc-vision/btc-runtime/runtime';
+
+// ─── Constants ──────────────────────────────────────────────────────────────
+
+// Ticket price: 100_000 satoshis = 0.001 BTC
+const TICKET_PRICE_SATS: u256 = u256.fromU64(100_000);
+
+// Draw every 144 blocks (~1 day on Bitcoin)
+const DRAW_INTERVAL_BLOCKS: u64 = 144;
+
+// Max tickets per address per round to prevent whale monopoly
+const MAX_TICKETS_PER_ADDRESS: u32 = 50;
+
+// Protocol fee: 2% to treasury
+const FEE_BPS: u256 = u256.fromU32(200);
+const BPS_BASE: u256 = u256.fromU32(10_000);
+
+// ─── Events ─────────────────────────────────────────────────────────────────
+
+@event('TicketPurchased', [
+    { name: 'buyer', type: ABIDataTypes.ADDRESS },
+    { name: 'ticketCount', type: ABIDataTypes.UINT32 },
+    { name: 'round', type: ABIDataTypes.UINT64 },
+])
+function emitTicketPurchased(_buyer: Address, _ticketCount: u32, _round: u64): void {}
+
+@event('DrawTriggered', [
+    { name: 'round', type: ABIDataTypes.UINT64 },
+    { name: 'blockNumber', type: ABIDataTypes.UINT64 },
+    { name: 'totalPrize', type: ABIDataTypes.UINT256 },
+])
+function emitDrawTriggered(_round: u64, _blockNumber: u64, _totalPrize: u256): void {}
+
+@event('WinnerSelected', [
+    { name: 'winner', type: ABIDataTypes.ADDRESS },
+    { name: 'prize', type: ABIDataTypes.UINT256 },
+    { name: 'round', type: ABIDataTypes.UINT64 },
+])
+function emitWinnerSelected(_winner: Address, _prize: u256, _round: u64): void {}
+
+@event('FortuneTold', [
+    { name: 'recipient', type: ABIDataTypes.ADDRESS },
+    { name: 'fortuneId', type: ABIDataTypes.UINT32 },
+])
+function emitFortuneTold(_recipient: Address, _fortuneId: u32): void {}
+
+// ─── Contract ────────────────────────────────────────────────────────────────
+
+@final
+export class BTCFortuneLottery extends OP_NET {
+    // ── Storage pointers ───────────────────────────────────────────────────
+
+    private readonly _roundPointer: u16 = Blockchain.nextPointer;
+    private readonly _prizePoolPointer: u16 = Blockchain.nextPointer;
+    private readonly _lastDrawBlockPointer: u16 = Blockchain.nextPointer;
+    private readonly _drawOpenPointer: u16 = Blockchain.nextPointer;
+    private readonly _totalTicketsPointer: u16 = Blockchain.nextPointer;
+    private readonly _treasuryPointer: u16 = Blockchain.nextPointer;
+    private readonly _participantCountPointer: u16 = Blockchain.nextPointer;
+    private readonly _fortuneCounterPointer: u16 = Blockchain.nextPointer;
+
+    // ── Stored values ──────────────────────────────────────────────────────
+
+    private readonly _currentRound: StoredU64 = new StoredU64(this._roundPointer, EMPTY_POINTER);
+    private readonly _prizePool: StoredU256 = new StoredU256(this._prizePoolPointer, EMPTY_POINTER);
+    private readonly _lastDrawBlock: StoredU64 = new StoredU64(this._lastDrawBlockPointer, EMPTY_POINTER);
+    private readonly _drawOpen: StoredBoolean = new StoredBoolean(this._drawOpenPointer, EMPTY_POINTER);
+    private readonly _totalTickets: StoredU32 = new StoredU32(this._totalTicketsPointer, EMPTY_POINTER);
+    private readonly _treasury: StoredU256 = new StoredU256(this._treasuryPointer, EMPTY_POINTER);
+    private readonly _participantCount: StoredU32 = new StoredU32(this._participantCountPointer, EMPTY_POINTER);
+    private readonly _fortuneCounter: StoredU32 = new StoredU32(this._fortuneCounterPointer, EMPTY_POINTER);
+
+    // ── Per-round ticket ledger: address => ticket count ───────────────────
+    private readonly _ticketsPointer: u16 = Blockchain.nextPointer;
+    private readonly _ticketMap: AddressMemoryMap = new AddressMemoryMap(this._ticketsPointer);
+
+    // ── Participant list for this round ────────────────────────────────────
+    private readonly _participantsPointer: u16 = Blockchain.nextPointer;
+    private readonly _participants: StoredAddressArray = new StoredAddressArray(this._participantsPointer, EMPTY_POINTER);
+
+    // ── Selectors ──────────────────────────────────────────────────────────
+    private readonly _buyTicketsSelector: Selector = encodeSelector('buyTickets(uint32)');
+    private readonly _triggerDrawSelector: Selector = encodeSelector('triggerDraw()');
+    private readonly _getFortuneSelector: Selector = encodeSelector('getFortune()');
+    private readonly _lotteryInfoSelector: Selector = encodeSelector('lotteryInfo()');
+    private readonly _myTicketsSelector: Selector = encodeSelector('myTickets(address)');
+    private readonly _withdrawTreasurySelector: Selector = encodeSelector('withdrawTreasury()');
+
+    // ── Constructor ────────────────────────────────────────────────────────
+
+    public constructor() {
+        super();
+    }
+
+    public override onDeployment(_calldata: Calldata): void {
+        this._currentRound.value = 1;
+        this._lastDrawBlock.value = Blockchain.block.number;
+        this._drawOpen.value = true;
+        this._prizePool.value = u256.Zero;
+        this._totalTickets.value = 0;
+        this._treasury.value = u256.Zero;
+        this._participantCount.value = 0;
+        this._fortuneCounter.value = 0;
+    }
+
+    // ── Routing ────────────────────────────────────────────────────────────
+
+    public override callMethod(calldata: Calldata): BytesWriter {
+        const selector = calldata.readSelector();
+
+        switch (selector) {
+            case this._buyTicketsSelector:
+                return this.buyTickets(calldata);
+            case this._triggerDrawSelector:
+                return this.triggerDraw(calldata);
+            case this._getFortuneSelector:
+                return this.getFortune(calldata);
+            case this._lotteryInfoSelector:
+                return this.lotteryInfo(calldata);
+            case this._myTicketsSelector:
+                return this.myTickets(calldata);
+            case this._withdrawTreasurySelector:
+                return this.withdrawTreasury(calldata);
+            default:
+                return super.callMethod(calldata);
+        }
+    }
+
+    // ── Public methods ─────────────────────────────────────────────────────
+
+    /**
+     * Buy one or more lottery tickets.
+     * Payment is verified via Bitcoin outputs to the contract address.
+     */
+    @method({ name: 'count', type: ABIDataTypes.UINT32 })
+    @returns({ name: 'success', type: ABIDataTypes.BOOL })
+    @emit('TicketPurchased')
+    public buyTickets(calldata: Calldata): BytesWriter {
+        const count: u32 = calldata.readU32();
+        if (count === 0) throw new Revert('Count must be > 0');
+        if (count > 100) throw new Revert('Max 100 tickets per transaction');
+
+        if (!this._drawOpen.value) {
+            throw new Revert('Draw is closed — wait for next round');
+        }
+
+        const sender: Address = Blockchain.tx.sender;
+
+        // Enforce per-address cap
+        const existing: u256 = this._ticketMap.get(sender);
+        const existingCount: u32 = existing.toU32();
+        const newTotal: u32 = existingCount + count;
+        if (newTotal > MAX_TICKETS_PER_ADDRESS) {
+            throw new Revert('Exceeds max tickets per address this round');
+        }
+
+        // Verify BTC payment via transaction outputs
+        const totalCostSats: u256 = SafeMath.mul(TICKET_PRICE_SATS, u256.fromU32(count));
+        this._verifyPayment(totalCostSats);
+
+        // Split: 98% to prize pool, 2% to treasury
+        const fee: u256 = SafeMath.div(SafeMath.mul(totalCostSats, FEE_BPS), BPS_BASE);
+        const prizeContribution: u256 = SafeMath.sub(totalCostSats, fee);
+
+        this._prizePool.value = SafeMath.add(this._prizePool.value, prizeContribution);
+        this._treasury.value = SafeMath.add(this._treasury.value, fee);
+
+        // Record tickets
+        this._ticketMap.set(sender, u256.fromU32(newTotal));
+        this._totalTickets.value = this._totalTickets.value + count;
+
+        // Add to participant list if first ticket this round
+        if (existingCount === 0) {
+            this._participants.push(sender);
+            this._participants.save();
+            this._participantCount.value = this._participantCount.value + 1;
+        }
+
+        emitTicketPurchased(sender, count, this._currentRound.value);
+
+        const writer = new BytesWriter(1);
+        writer.writeBoolean(true);
+        return writer;
+    }
+
+    /**
+     * Trigger the draw. Anyone can call after DRAW_INTERVAL_BLOCKS have passed.
+     * Uses Bitcoin block hash as on-chain verifiable randomness source.
+     */
+    @method()
+    @returns({ name: 'winner', type: ABIDataTypes.ADDRESS })
+    @emit('DrawTriggered')
+    @emit('WinnerSelected')
+    public triggerDraw(_calldata: Calldata): BytesWriter {
+        const currentBlock: u64 = Blockchain.block.number;
+        const lastDraw: u64 = this._lastDrawBlock.value;
+        const elapsed: u64 = currentBlock - lastDraw;
+
+        if (elapsed < DRAW_INTERVAL_BLOCKS) {
+            throw new Revert('Too early — draw interval not reached');
+        }
+
+        const participantCount: u32 = this._participantCount.value;
+        if (participantCount === 0) {
+            throw new Revert('No participants this round');
+        }
+
+        const prizePool: u256 = this._prizePool.value;
+        const round: u64 = this._currentRound.value;
+
+        emitDrawTriggered(round, currentBlock, prizePool);
+
+        // ── Verifiable on-chain randomness via block hash ──────────────────
+        const blockHash: Uint8Array = Blockchain.block.hash;
+        let seed: u64 = 0;
+        for (let i: i32 = 0; i < 8 && i < blockHash.length; i++) {
+            seed = seed ^ ((blockHash[i] as u64) << (i * 8));
+        }
+        seed = seed ^ round;
+
+        const totalTickets: u32 = this._totalTickets.value;
+        const winningTicketIndex: u64 = seed % (totalTickets as u64);
+        const winner: Address = this._resolveWinner(winningTicketIndex);
+
+        this._recordWinnerPrize(winner, prizePool, round);
+        this._resetRound(currentBlock);
+
+        emitWinnerSelected(winner, prizePool, round);
+
+        const writer = new BytesWriter(32);
+        writer.writeAddress(winner);
+        return writer;
+    }
+
+    /**
+     * AI Fortune Teller — returns a quirky fortune ID before entering.
+     * The fortune text lives in the frontend (gas-efficient).
+     */
+    @method()
+    @returns({ name: 'fortuneId', type: ABIDataTypes.UINT32 })
+    @emit('FortuneTold')
+    public getFortune(_calldata: Calldata): BytesWriter {
+        const sender: Address = Blockchain.tx.sender;
+        const counter: u32 = this._fortuneCounter.value + 1;
+        this._fortuneCounter.value = counter;
+
+        let addressHash: u32 = 0;
+        const addrBytes: Uint8Array = sender.toBytes();
+        for (let i: i32 = 0; i < addrBytes.length && i < 4; i++) {
+            addressHash = addressHash ^ ((addrBytes[i] as u32) << (i * 8));
+        }
+        const fortuneId: u32 = (addressHash ^ counter) % 20;
+
+        emitFortuneTold(sender, fortuneId);
+
+        const writer = new BytesWriter(4);
+        writer.writeU32(fortuneId);
+        return writer;
+    }
+
+    /**
+     * View: lottery status snapshot.
+     */
+    @view
+    @method()
+    @returns(
+        { name: 'round', type: ABIDataTypes.UINT64 },
+        { name: 'prizePool', type: ABIDataTypes.UINT256 },
+        { name: 'totalTickets', type: ABIDataTypes.UINT32 },
+        { name: 'participantCount', type: ABIDataTypes.UINT32 },
+        { name: 'drawOpen', type: ABIDataTypes.BOOL },
+        { name: 'lastDrawBlock', type: ABIDataTypes.UINT64 },
+        { name: 'nextDrawBlock', type: ABIDataTypes.UINT64 },
+        { name: 'ticketPriceSats', type: ABIDataTypes.UINT256 },
+    )
+    public lotteryInfo(_calldata: Calldata): BytesWriter {
+        const lastDraw: u64 = this._lastDrawBlock.value;
+        const nextDraw: u64 = lastDraw + DRAW_INTERVAL_BLOCKS;
+
+        const writer = new BytesWriter(32 + 4 + 4 + 1 + 8 + 8 + 32 + 8);
+        writer.writeU64(this._currentRound.value);
+        writer.writeU256(this._prizePool.value);
+        writer.writeU32(this._totalTickets.value);
+        writer.writeU32(this._participantCount.value);
+        writer.writeBoolean(this._drawOpen.value);
+        writer.writeU64(lastDraw);
+        writer.writeU64(nextDraw);
+        writer.writeU256(TICKET_PRICE_SATS);
+        return writer;
+    }
+
+    /**
+     * View: how many tickets does an address hold this round?
+     */
+    @view
+    @method({ name: 'buyer', type: ABIDataTypes.ADDRESS })
+    @returns({ name: 'tickets', type: ABIDataTypes.UINT32 })
+    public myTickets(calldata: Calldata): BytesWriter {
+        const addr: Address = calldata.readAddress();
+        const stored: u256 = this._ticketMap.get(addr);
+        const writer = new BytesWriter(4);
+        writer.writeU32(stored.toU32());
+        return writer;
+    }
+
+    /**
+     * Owner-only: withdraw accumulated treasury fees.
+     */
+    @method()
+    @returns({ name: 'amount', type: ABIDataTypes.UINT256 })
+    public withdrawTreasury(_calldata: Calldata): BytesWriter {
+        this.onlyDeployer(Blockchain.tx.sender);
+
+        const amount: u256 = this._treasury.value;
+        if (u256.eq(amount, u256.Zero)) {
+            throw new Revert('Nothing to withdraw');
+        }
+        this._treasury.value = u256.Zero;
+
+        const writer = new BytesWriter(32);
+        writer.writeU256(amount);
+        return writer;
+    }
+
+    // ── Internal helpers ───────────────────────────────────────────────────
+
+    private _verifyPayment(expectedSats: u256): void {
+        const outputs = Blockchain.tx.outputs;
+        let totalReceived: u256 = u256.Zero;
+
+        for (let i: i32 = 0; i < outputs.length; i++) {
+            const output = outputs[i];
+            if (output.to.equals(Blockchain.contractAddress)) {
+                totalReceived = SafeMath.add(totalReceived, u256.fromU64(output.value));
+            }
+        }
+
+        if (u256.lt(totalReceived, expectedSats)) {
+            throw new Revert('Insufficient BTC payment');
+        }
+    }
+
+    private _resolveWinner(winningTicketIndex: u64): Address {
+        let accumulated: u64 = 0;
+        const count: u32 = this._participantCount.value;
+
+        for (let i: u32 = 0; i < count; i++) {
+            const participant: Address = this._participants.get(i);
+            const tickets: u256 = this._ticketMap.get(participant);
+            accumulated = accumulated + tickets.toU64();
+
+            if (winningTicketIndex < accumulated) {
+                return participant;
+            }
+        }
+
+        return this._participants.get(count - 1);
+    }
+
+    private _recordWinnerPrize(winner: Address, prize: u256, _round: u64): void {
+        this._prizePool.value = u256.Zero;
+        const existing: u256 = this._ticketMap.get(winner);
+        this._ticketMap.set(winner, SafeMath.add(existing, prize));
+    }
+
+    private _resetRound(currentBlock: u64): void {
+        const count: u32 = this._participantCount.value;
+        for (let i: u32 = 0; i < count; i++) {
+            const participant: Address = this._participants.get(i);
+            this._ticketMap.delete(participant);
+        }
+        for (let i: u32 = 0; i < count; i++) {
+            this._participants.deleteLast();
+        }
+        this._participants.save();
+
+        this._currentRound.value = this._currentRound.value + 1;
+        this._lastDrawBlock.value = currentBlock;
+        this._totalTickets.value = 0;
+        this._participantCount.value = 0;
+        this._drawOpen.value = true;
+    }
+}
